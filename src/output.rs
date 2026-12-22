@@ -3,6 +3,10 @@ use std::io;
 #[cfg(feature = "paging")]
 use std::process::Child;
 #[cfg(feature = "paging")]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(feature = "paging")]
+use std::sync::Arc;
+#[cfg(feature = "paging")]
 use std::thread::{spawn, JoinHandle};
 
 use crate::error::*;
@@ -19,10 +23,35 @@ pub struct BuiltinPager {
     handle: Option<JoinHandle<Result<()>>>,
 }
 
+/// Whether the builtin pager should start with line wrapping enabled.
+///
+/// `--wrap=never` / `-S` map to [`WrappingMode::NoWrapping(true)`](WrappingMode::NoWrapping).
+/// Auto mode can also disable wrapping (`NoWrapping(false)`), for example with `--style=plain`.
+#[cfg(feature = "paging")]
+fn builtin_pager_starts_with_wrapping(wrapping_mode: WrappingMode) -> bool {
+    !matches!(wrapping_mode, WrappingMode::NoWrapping(_))
+}
+
+/// Toggle tracked wrap state and return the minus event that applies it.
+///
+/// `InputEvent::HorizontalScroll(val)` sets minus line wrapping to `val`.
+#[cfg(feature = "paging")]
+fn toggle_builtin_pager_wrap(wrapping: &AtomicBool) -> minus::input::InputEvent {
+    let previously_wrapping = wrapping.fetch_xor(true, Ordering::SeqCst);
+    minus::input::InputEvent::HorizontalScroll(!previously_wrapping)
+}
+
 #[cfg(feature = "paging")]
 impl BuiltinPager {
-    fn new() -> Self {
+    fn new(wrapping_mode: WrappingMode) -> Result<Self> {
         let pager = minus::Pager::new();
+
+        let wrap_lines = builtin_pager_starts_with_wrapping(wrapping_mode);
+        if !wrap_lines {
+            // `horizontal_scroll(true)` disables wrapping so long lines can be scrolled.
+            pager.horizontal_scroll(true)?;
+        }
+        let wrapping = Arc::new(AtomicBool::new(wrap_lines));
 
         let mut input_register = minus::input::HashedEventRegister::default();
         minus::input::generate_default_bindings(&mut input_register);
@@ -32,6 +61,18 @@ impl BuiltinPager {
         input_register.add_key_events(&["end"], |_, _| {
             minus::input::InputEvent::UpdateUpperMark(usize::MAX)
         });
+
+        // `w` toggles wrapping. Keep Ctrl+H in sync with the same tracked state so the
+        // two bindings cannot drift apart. Default minus already toggles on Ctrl+H, but
+        // bat cannot read minus's crate-private wrap flag.
+        let wrapping_for_w = wrapping.clone();
+        input_register.add_key_events(&["w"], move |_, _| {
+            toggle_builtin_pager_wrap(&wrapping_for_w)
+        });
+        input_register.add_key_events(&["c-h", "c-s-h"], move |_, _| {
+            toggle_builtin_pager_wrap(&wrapping)
+        });
+
         pager
             .set_input_classifier(Box::new(input_register))
             .expect("failed to set input classifier on newly created pager");
@@ -42,7 +83,7 @@ impl BuiltinPager {
                 minus::dynamic_paging(pager).map_err(Error::from)
             }))
         };
-        Self { pager, handle }
+        Ok(Self { pager, handle })
     }
 }
 
@@ -112,7 +153,7 @@ impl OutputType {
         }
 
         if pager.kind == PagerKind::Builtin {
-            return Ok(OutputType::BuiltinPager(BuiltinPager::new()));
+            return Ok(OutputType::BuiltinPager(BuiltinPager::new(wrapping_mode)?));
         }
 
         let resolved_path = match grep_cli::resolve_binary(&pager.bin) {
@@ -214,6 +255,18 @@ impl OutputType {
         false
     }
 
+    /// The builtin pager wraps (and can toggle wrapping) itself, so bat must not
+    /// pre-wrap the text it sends to that pager.
+    #[cfg(feature = "paging")]
+    pub(crate) fn defers_wrapping(&self) -> bool {
+        matches!(self, OutputType::BuiltinPager(_))
+    }
+
+    #[cfg(not(feature = "paging"))]
+    pub(crate) fn defers_wrapping(&self) -> bool {
+        false
+    }
+
     pub fn handle<'a>(&'a mut self) -> Result<OutputHandle<'a>> {
         Ok(match *self {
             #[cfg(feature = "paging")]
@@ -265,5 +318,41 @@ impl OutputHandle<'_> {
             Self::IoWrite(handle) => handle.flush().map_err(Into::into),
             Self::FmtWrite(_) => Ok(()),
         }
+    }
+}
+
+#[cfg(all(test, feature = "paging"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtin_pager_wrap_starts_off_when_wrapping_disabled() {
+        assert!(!builtin_pager_starts_with_wrapping(
+            WrappingMode::NoWrapping(true)
+        ));
+        assert!(!builtin_pager_starts_with_wrapping(
+            WrappingMode::NoWrapping(false)
+        ));
+    }
+
+    #[test]
+    fn builtin_pager_wrap_starts_on_for_character_and_word_wrap() {
+        assert!(builtin_pager_starts_with_wrapping(WrappingMode::Character));
+        assert!(builtin_pager_starts_with_wrapping(WrappingMode::Word));
+    }
+
+    #[test]
+    fn toggling_wrap_flips_horizontal_scroll_event() {
+        let wrapping = AtomicBool::new(true);
+        assert_eq!(
+            toggle_builtin_pager_wrap(&wrapping),
+            minus::input::InputEvent::HorizontalScroll(false)
+        );
+        assert!(!wrapping.load(Ordering::SeqCst));
+        assert_eq!(
+            toggle_builtin_pager_wrap(&wrapping),
+            minus::input::InputEvent::HorizontalScroll(true)
+        );
+        assert!(wrapping.load(Ordering::SeqCst));
     }
 }

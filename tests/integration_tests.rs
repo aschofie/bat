@@ -15,7 +15,7 @@ mod unix {
     pub use std::time::{Duration, Instant};
 
     pub use assert_cmd::assert::OutputAssertExt;
-    pub use nix::pty::{openpty, OpenptyResult};
+    pub use nix::pty::{openpty, OpenptyResult, Winsize};
     pub use wait_timeout::ChildExt;
 
     pub const SAFE_CHILD_PROCESS_CREATION_TIME: Duration = Duration::from_millis(100);
@@ -5450,6 +5450,177 @@ fn s_flag_respected_with_paging_always() {
             .stdout(predicate::str::contains("abcdefghigklmnopqrstuvxyzabcdefghigklmnopqrstuvxyzabcdefghigklmnopqrstuvxyzabcdefghigklmnopqrstuvxyz").normalize())
             .stderr("");
     });
+}
+
+#[cfg(unix)]
+fn strip_ansi_codes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for c in chars.by_ref() {
+                    if c.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        if c != '\r' {
+            out.push(c);
+        }
+    }
+    out
+}
+
+#[cfg(unix)]
+fn run_builtin_pager_session(args: &[&str], keys: &[&[u8]]) -> String {
+    let winsize = Winsize {
+        ws_row: 24,
+        ws_col: 40,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    let OpenptyResult { master, slave } = openpty(&winsize, None).unwrap();
+    let mut master = File::from(master);
+    let slave = File::from(slave);
+
+    let mut child = bat_raw_command()
+        .args(args)
+        .env("TERM", "xterm-256color")
+        .env("BAT_PAGER", "builtin")
+        .stdin(slave.try_clone().unwrap())
+        .stdout(slave.try_clone().unwrap())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let start = Instant::now();
+    let mut stdout = Vec::new();
+    loop {
+        stdout.extend(read_pty_output(&mut master));
+        let text = String::from_utf8_lossy(&stdout);
+        if strip_ansi_codes(&text).contains("WRAPMARK") {
+            break;
+        }
+        if child.try_wait().unwrap().is_some() {
+            break;
+        }
+        if start.elapsed() > CHILD_WAIT_TIMEOUT {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("builtin pager did not show content: {text:?}");
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    let mut snapshots = vec![strip_ansi_codes(&String::from_utf8_lossy(&stdout))];
+    for key in keys {
+        master.write_all(key).unwrap();
+        master.flush().unwrap();
+        thread::sleep(Duration::from_millis(80));
+        stdout.extend(read_pty_output(&mut master));
+        snapshots.push(strip_ansi_codes(&String::from_utf8_lossy(&stdout)));
+    }
+
+    master.write_all(b"q").unwrap();
+    master.flush().unwrap();
+
+    let start = Instant::now();
+    loop {
+        stdout.extend(read_pty_output(&mut master));
+        if child.try_wait().unwrap().is_some() {
+            break;
+        }
+        if start.elapsed() > CHILD_WAIT_TIMEOUT {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("builtin pager did not exit after q");
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    snapshots.pop().unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+#[serial]
+fn builtin_pager_wraps_long_lines_by_default() {
+    let long_line = format!("WRAPMARK{}TAILMARK\n", "x".repeat(50));
+    let tmp = tempdir().unwrap();
+    let path = tmp.path().join("long.txt");
+    std::fs::write(&path, long_line).unwrap();
+
+    let screen = run_builtin_pager_session(
+        &[
+            "--paging=always",
+            "--pager=builtin",
+            "--wrap=character",
+            "--style=plain",
+            "--color=never",
+            path.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(
+        screen.contains("WRAPMARK") && screen.contains("TAILMARK"),
+        "expected wrapped builtin pager output to show both ends of the long line: {screen:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+#[serial]
+fn builtin_pager_wrap_never_starts_unwrapped_and_w_toggles() {
+    let long_line = format!("WRAPMARK{}TAILMARK\n", "x".repeat(50));
+    let tmp = tempdir().unwrap();
+    let path = tmp.path().join("long.txt");
+    std::fs::write(&path, long_line).unwrap();
+
+    let unwrapped = run_builtin_pager_session(
+        &[
+            "--paging=always",
+            "--pager=builtin",
+            "--wrap=never",
+            "--style=plain",
+            "--color=never",
+            path.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(
+        unwrapped.contains("WRAPMARK"),
+        "expected start of long line: {unwrapped:?}"
+    );
+    assert!(
+        !unwrapped.contains("TAILMARK"),
+        "wrap=never should start with wrapping off so the tail is off-screen: {unwrapped:?}"
+    );
+
+    let toggled = run_builtin_pager_session(
+        &[
+            "--paging=always",
+            "--pager=builtin",
+            "--wrap=never",
+            "--style=plain",
+            "--color=never",
+            path.to_str().unwrap(),
+        ],
+        &[b"w"],
+    );
+    assert!(
+        toggled.contains("TAILMARK"),
+        "pressing w should enable wrapping and reveal the tail: {toggled:?}"
+    );
 }
 
 #[test]
