@@ -53,6 +53,10 @@ pub struct Config<'a> {
     /// The character width of the terminal
     pub term_width: usize,
 
+    /// Whether `--terminal-width` or `BAT_WIDTH` set the width explicitly.
+    /// Pagers wrap at the real terminal width, so an explicit width stays with the printer.
+    pub explicit_term_width: bool,
+
     /// The width of tab characters.
     /// Currently, a value of 0 will cause tabs to be passed through without expanding them.
     pub tab_width: usize,

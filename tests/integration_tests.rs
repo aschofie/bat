@@ -5479,19 +5479,12 @@ fn strip_ansi_codes(input: &str) -> String {
 
 #[cfg(unix)]
 fn make_controlling_terminal(fd: i32) -> std::io::Result<()> {
-    unsafe extern "C" {
-        fn setsid() -> i32;
-        fn ioctl(fd: i32, request: u64, ...) -> i32;
-    }
-    if unsafe { setsid() } < 0 {
+    // Use the platform ioctl request and signatures. Linux's TIOCSCTTY number is
+    // not valid on every Unix that runs these tests.
+    if unsafe { nix::libc::setsid() } < 0 {
         return Err(std::io::Error::last_os_error());
     }
-    // Linux and macOS use different TIOCSCTTY request numbers.
-    #[cfg(target_os = "macos")]
-    let request = 0x2000_7461;
-    #[cfg(not(target_os = "macos"))]
-    let request = 0x540E;
-    if unsafe { ioctl(fd, request, 0) } != 0 {
+    if unsafe { nix::libc::ioctl(fd, nix::libc::TIOCSCTTY, 0) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
     Ok(())
@@ -5513,6 +5506,9 @@ fn run_pager_session(args: &[&str], keys: &[&[u8]], pager: Option<&str>) -> Stri
     command
         .args(args)
         .env("TERM", "xterm-256color")
+        .env_remove("LESS")
+        .env_remove("LESSKEY")
+        .env_remove("LESSKEYIN")
         .stdin(slave.try_clone().unwrap())
         .stdout(slave.try_clone().unwrap())
         .stderr(Stdio::piped());
@@ -5722,6 +5718,71 @@ fn default_less_pager_s_toggles_wrapping() {
         !chopped.contains("TAILMARK"),
         "pressing S should chop the long line so the tail is off-screen: {chopped:?}"
     );
+}
+
+#[cfg(unix)]
+fn markers_share_a_line(screen: &str) -> bool {
+    screen
+        .lines()
+        .any(|line| line.contains("WRAPMARK") && line.contains("TAILMARK"))
+}
+
+#[cfg(unix)]
+#[test]
+#[serial]
+fn pager_keeps_word_wrap_and_explicit_width() {
+    // One token longer than the 40-column PTY would be split by character wrapping.
+    // Word wrapping moves the whole token, so TAILMARK stays intact.
+    let word_line = format!("WRAPMARK {}TAILMARK\n", "x".repeat(27));
+    let tmp = tempdir().unwrap();
+    let word_path = tmp.path().join("word.txt");
+    std::fs::write(&word_path, word_line).unwrap();
+
+    for pager in [None, Some("builtin")] {
+        let screen = run_pager_session(
+            &[
+                "--paging=always",
+                "--wrap=word",
+                "--style=plain",
+                "--color=never",
+                word_path.to_str().unwrap(),
+            ],
+            &[],
+            pager,
+        );
+        assert!(
+            screen.contains("TAILMARK"),
+            "expected --wrap=word to keep TAILMARK intact: {screen:?}"
+        );
+    }
+
+    // 30 characters fit on the 40-column PTY, but not in a 20-column wrap width.
+    let width_line = format!("WRAPMARK{}TAILMARK\n", "x".repeat(14));
+    let width_path = tmp.path().join("width.txt");
+    std::fs::write(&width_path, width_line).unwrap();
+
+    for pager in [None, Some("builtin")] {
+        let screen = run_pager_session(
+            &[
+                "--paging=always",
+                "--wrap=character",
+                "--terminal-width=20",
+                "--style=plain",
+                "--color=never",
+                width_path.to_str().unwrap(),
+            ],
+            &[],
+            pager,
+        );
+        assert!(
+            screen.contains("WRAPMARK") && screen.contains("TAILMARK"),
+            "expected both markers after wrapping at the explicit width: {screen:?}"
+        );
+        assert!(
+            !markers_share_a_line(&screen),
+            "expected --terminal-width=20 to wrap before the 40-column PTY edge: {screen:?}"
+        );
+    }
 }
 
 #[test]

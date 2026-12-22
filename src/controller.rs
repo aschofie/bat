@@ -13,6 +13,8 @@ use crate::output::{OutputHandle, OutputType};
 #[cfg(feature = "paging")]
 use crate::paging::PagingMode;
 use crate::printer::{InteractivePrinter, Printer, SimplePrinter};
+#[cfg(feature = "paging")]
+use crate::wrapping::WrappingMode;
 use std::collections::VecDeque;
 use std::io::{self, BufRead, Write};
 use std::mem;
@@ -95,8 +97,16 @@ impl Controller<'_> {
         };
 
         // less and the builtin pager own wrapping so `S` can toggle it at runtime.
+        // They cannot apply `--wrap=word` or an explicit `--terminal-width`/`BAT_WIDTH`,
+        // so the printer keeps wrapping in those cases.
         let defer_wrapping = match (&output_handle, &output_type_opt) {
-            (None, Some(ot)) => ot.defers_wrapping(),
+            (None, Some(ot)) => {
+                ot.defers_wrapping()
+                    && pager_can_apply_wrapping(
+                        self.config.wrapping_mode,
+                        self.config.explicit_term_width,
+                    )
+            }
             _ => false,
         };
 
@@ -395,4 +405,12 @@ impl Controller<'_> {
         }
         Ok(())
     }
+}
+
+/// Whether the pager can apply the same wrapping the printer would.
+/// less and minus wrap on characters at the terminal width; they have no word wrap
+/// and they ignore bat's `--terminal-width` / `BAT_WIDTH`.
+#[cfg(feature = "paging")]
+fn pager_can_apply_wrapping(wrapping_mode: WrappingMode, explicit_term_width: bool) -> bool {
+    !explicit_term_width && wrapping_mode != WrappingMode::Word
 }

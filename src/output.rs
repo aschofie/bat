@@ -128,6 +128,45 @@ pub enum OutputType {
     Stdout(io::Stdout),
 }
 
+/// Whether a less argument selects a key file.
+///
+/// Recognizes `-k FILE`, `-kFILE`, a short cluster that includes `k` (which takes the
+/// rest of the cluster or the next argument as the filename), and `--lesskey*`.
+#[cfg(feature = "paging")]
+fn less_arg_sets_key_file(arg: &str) -> bool {
+    if arg.starts_with("--lesskey") {
+        return true;
+    }
+    if let Some(shorts) = arg.strip_prefix('-') {
+        if !shorts.starts_with('-') {
+            return shorts.contains('k');
+        }
+    }
+    false
+}
+
+/// Whether any less argument selects a key file.
+#[cfg(feature = "paging")]
+fn less_args_set_key_file<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    args.into_iter()
+        .any(|arg| less_arg_sets_key_file(arg.as_ref()))
+}
+
+/// Whether `$LESS` selects a key file. The value itself is left unchanged.
+#[cfg(feature = "paging")]
+fn less_env_sets_key_file(less: &str) -> bool {
+    match shell_words::split(less) {
+        Ok(args) => less_args_set_key_file(args),
+        // An unparseable value might still contain a key-file option. Leave the
+        // user's less configuration alone rather than installing bat's binding.
+        Err(_) => less.contains("-k") || less.contains("--lesskey"),
+    }
+}
+
 /// A lesskey binding for `S`, either compiled for `-k` or source for `--lesskey-src`.
 #[cfg(feature = "paging")]
 enum LessWrapToggleKey {
@@ -150,6 +189,12 @@ impl LessWrapToggleKey {
 /// `-k` requires a compiled lesskey file. `less` 590+ can take the source with `--lesskey-src`.
 #[cfg(feature = "paging")]
 fn write_less_wrap_toggle_key(less_version: Option<&LessVersion>) -> Option<LessWrapToggleKey> {
+    // BusyBox `less` does not accept `-k`. A successful GNU `lesskey` compile must not
+    // produce a key file that would then be passed to BusyBox.
+    if less_version == Some(&LessVersion::BusyBox) {
+        return None;
+    }
+
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -257,12 +302,13 @@ impl OutputType {
             let replace_arguments_to_less = pager.source == PagerSource::EnvVarPager;
             let less_version = retrieve_less_version(&pager.bin);
             // When bat replaces PAGER arguments, a user `-k` in that string is not passed on.
+            // `$LESS` is still read by less, including key-file options such as `-kFILE`.
             let user_set_lesskey = std::env::var_os("LESSKEY").is_some()
                 || std::env::var_os("LESSKEYIN").is_some()
-                || (!replace_arguments_to_less
-                    && args
-                        .iter()
-                        .any(|arg| arg == "-k" || arg.starts_with("--lesskey")));
+                || std::env::var("LESS")
+                    .ok()
+                    .is_some_and(|less| less_env_sets_key_file(&less))
+                || (!replace_arguments_to_less && less_args_set_key_file(&args));
 
             if args.is_empty() || replace_arguments_to_less {
                 p.arg("-R"); // Short version of --RAW-CONTROL-CHARS for maximum compatibility
@@ -471,5 +517,25 @@ mod tests {
             minus::input::InputEvent::HorizontalScroll(true)
         );
         assert!(wrapping.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn lesskey_options_are_recognized() {
+        assert!(less_arg_sets_key_file("-k"));
+        assert!(less_arg_sets_key_file("-k/tmp/user.keys"));
+        assert!(less_arg_sets_key_file("-Rk/tmp/user.keys"));
+        assert!(less_arg_sets_key_file("--lesskey=/tmp/user.keys"));
+        assert!(less_arg_sets_key_file("--lesskey-src=/tmp/user.keys"));
+        assert!(!less_arg_sets_key_file("-R"));
+        assert!(!less_arg_sets_key_file("-K"));
+        assert!(!less_arg_sets_key_file("--RAW-CONTROL-CHARS"));
+        assert!(less_args_set_key_file(["-R", "-k", "/tmp/user.keys"]));
+        assert!(less_env_sets_key_file("-R -k/tmp/user.keys"));
+        assert!(!less_env_sets_key_file("-R -F"));
+    }
+
+    #[test]
+    fn busybox_less_does_not_get_a_wrap_toggle_key_file() {
+        assert!(write_less_wrap_toggle_key(Some(&LessVersion::BusyBox)).is_none());
     }
 }

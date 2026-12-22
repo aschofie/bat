@@ -300,6 +300,7 @@ impl<'a> PrettyPrinter<'a> {
         self.config.term_width = self
             .term_width
             .unwrap_or_else(|| Term::stdout().size().1 as usize);
+        self.config.explicit_term_width = self.term_width.is_some();
 
         self.config.style_components.clear();
         if self.active_style_components.grid {
