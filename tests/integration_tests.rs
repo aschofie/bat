@@ -5433,6 +5433,128 @@ fn wrap_never_flag_respected_with_paging_always() {
     });
 }
 
+#[cfg(unix)]
+fn run_builtin_pager_session(args: &[&str], keys: &[&[u8]]) -> String {
+    let winsize = nix::pty::Winsize {
+        ws_row: 24,
+        ws_col: 40,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    let OpenptyResult { master, slave } = openpty(&winsize, None).unwrap();
+    let mut master = File::from(master);
+    let slave = File::from(slave);
+
+    let mut command = bat_raw_command();
+    command
+        .args(args)
+        .env("TERM", "xterm-256color")
+        .env("BAT_PAGER", "builtin")
+        .stdin(slave.try_clone().unwrap())
+        .stdout(slave.try_clone().unwrap())
+        .stderr(Stdio::piped());
+    // The builtin pager reads keys from the terminal, so the PTY must be controlling.
+    let slave_fd = {
+        use std::os::fd::AsRawFd;
+        slave.as_raw_fd()
+    };
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        command.pre_exec(move || {
+            if nix::libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if nix::libc::ioctl(slave_fd, nix::libc::TIOCSCTTY as _, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = command.spawn().unwrap();
+
+    let start = Instant::now();
+    let mut stdout = Vec::new();
+    let mut keys = keys.iter();
+    let mut sent_quit = false;
+    loop {
+        stdout.extend(read_pty_output(&mut master));
+        if start.elapsed() > Duration::from_millis(1200) {
+            if let Some(key) = keys.next() {
+                master.write_all(key).unwrap();
+                // Give the pager time to redraw before the next key or quit.
+                thread::sleep(Duration::from_millis(200));
+                stdout.extend(read_pty_output(&mut master));
+                continue;
+            }
+            if !sent_quit {
+                master.write_all(b"q").unwrap();
+                sent_quit = true;
+            }
+        }
+        if child.try_wait().unwrap().is_some() {
+            stdout.extend(read_pty_output(&mut master));
+            break;
+        }
+        if start.elapsed() > CHILD_WAIT_TIMEOUT {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!(
+                "builtin pager did not exit: {}",
+                String::from_utf8_lossy(&stdout)
+            );
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    child.wait().unwrap();
+    String::from_utf8_lossy(&stdout).into_owned()
+}
+
+#[cfg(unix)]
+#[test]
+#[serial]
+fn builtin_pager_s_toggles_wrapping_after_chop() {
+    let long_line = format!("WRAPMARK{}TAILMARK\n", "x".repeat(50));
+    let tmp = tempdir().unwrap();
+    let path = tmp.path().join("long.txt");
+    std::fs::write(&path, long_line).unwrap();
+
+    let chopped = run_builtin_pager_session(
+        &[
+            "--paging=always",
+            "--pager=builtin",
+            "-S",
+            "--style=plain",
+            "--color=never",
+            path.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(
+        chopped.contains("WRAPMARK"),
+        "expected chopped line start: {chopped:?}"
+    );
+    assert!(
+        !chopped.contains("TAILMARK"),
+        "expected -S to keep the tail off a 40-column screen: {chopped:?}"
+    );
+
+    let wrapped = run_builtin_pager_session(
+        &[
+            "--paging=always",
+            "--pager=builtin",
+            "-S",
+            "--style=plain",
+            "--color=never",
+            path.to_str().unwrap(),
+        ],
+        &[b"S"],
+    );
+    assert!(
+        wrapped.contains("TAILMARK"),
+        "pressing S should wrap the chopped line and reveal the tail: {wrapped:?}"
+    );
+}
+
 #[test]
 #[serial]
 fn s_flag_respected_with_paging_always() {

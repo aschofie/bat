@@ -3,6 +3,10 @@ use std::io;
 #[cfg(feature = "paging")]
 use std::process::Child;
 #[cfg(feature = "paging")]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(feature = "paging")]
+use std::sync::Arc;
+#[cfg(feature = "paging")]
 use std::thread::{spawn, JoinHandle};
 
 use crate::error::*;
@@ -21,8 +25,16 @@ pub struct BuiltinPager {
 
 #[cfg(feature = "paging")]
 impl BuiltinPager {
-    fn new() -> Self {
+    fn new(wrapping_mode: WrappingMode) -> Result<Self> {
         let pager = minus::Pager::new();
+
+        // `--wrap=never` / `-S` already leave lines unwrapped. Start chopped so the
+        // builtin pager matches `less -S`, and `S` can turn wrapping back on.
+        let wrap_lines = wrapping_mode != WrappingMode::NoWrapping(true);
+        if !wrap_lines {
+            pager.horizontal_scroll(true)?;
+        }
+        let wrapping = Arc::new(AtomicBool::new(wrap_lines));
 
         let mut input_register = minus::input::HashedEventRegister::default();
         minus::input::generate_default_bindings(&mut input_register);
@@ -31,6 +43,17 @@ impl BuiltinPager {
         });
         input_register.add_key_events(&["end"], |_, _| {
             minus::input::InputEvent::UpdateUpperMark(usize::MAX)
+        });
+        // `S` toggles wrapping. Keep Ctrl+H on the same state so the two keys cannot drift.
+        // `HorizontalScroll(val)` sets minus line wrapping to `val`.
+        let wrapping_for_s = wrapping.clone();
+        input_register.add_key_events(&["S"], move |_, _| {
+            let previously_wrapping = wrapping_for_s.fetch_xor(true, Ordering::SeqCst);
+            minus::input::InputEvent::HorizontalScroll(!previously_wrapping)
+        });
+        input_register.add_key_events(&["c-h", "c-s-h"], move |_, _| {
+            let previously_wrapping = wrapping.fetch_xor(true, Ordering::SeqCst);
+            minus::input::InputEvent::HorizontalScroll(!previously_wrapping)
         });
         pager
             .set_input_classifier(Box::new(input_register))
@@ -42,7 +65,7 @@ impl BuiltinPager {
                 minus::dynamic_paging(pager).map_err(Error::from)
             }))
         };
-        Self { pager, handle }
+        Ok(Self { pager, handle })
     }
 }
 
@@ -112,7 +135,7 @@ impl OutputType {
         }
 
         if pager.kind == PagerKind::Builtin {
-            return Ok(OutputType::BuiltinPager(BuiltinPager::new()));
+            return Ok(OutputType::BuiltinPager(BuiltinPager::new(wrapping_mode)?));
         }
 
         let resolved_path = match grep_cli::resolve_binary(&pager.bin) {
