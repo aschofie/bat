@@ -235,8 +235,8 @@ pub fn build_app(interactive_output: bool) -> Command {
                 .long_help("Specify the text-wrapping mode (*auto*, never, character, word). \
                            The '--terminal-width' option can be used in addition to \
                            control the output width. In 'less' and the builtin pager, \
-                           press 'S' to toggle line wrapping. '--wrap=never' and '-S' \
-                           start with wrapping off."),
+                           press 'S' to toggle line wrapping when the pager can wrap the \
+                           same way bat would. '--wrap=never' and '-S' start with wrapping off."),
         )
         .arg(
             Arg::new("chop-long-lines")

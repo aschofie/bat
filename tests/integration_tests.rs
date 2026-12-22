@@ -5670,11 +5670,7 @@ fn builtin_pager_wrap_never_starts_unwrapped_and_s_toggles() {
 #[test]
 #[serial]
 fn default_less_pager_s_toggles_wrapping() {
-    if std::process::Command::new("less")
-        .arg("--version")
-        .output()
-        .is_err()
-    {
+    if !less_can_install_wrap_toggle() {
         return;
     }
 
@@ -5718,6 +5714,45 @@ fn default_less_pager_s_toggles_wrapping() {
         !chopped.contains("TAILMARK"),
         "pressing S should chop the long line so the tail is off-screen: {chopped:?}"
     );
+}
+
+#[cfg(unix)]
+fn less_can_install_wrap_toggle() -> bool {
+    let Ok(version) = std::process::Command::new("less").arg("--version").output() else {
+        return false;
+    };
+    if !version.status.success() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&version.stdout);
+    if text.contains("BusyBox") {
+        return false;
+    }
+    // `-k` needs a compiled lesskey file. less 590+ can also read the source directly.
+    if lesskey_compiles() {
+        return true;
+    }
+    text.split_whitespace()
+        .nth(1)
+        .and_then(|major| major.parse::<u32>().ok())
+        .is_some_and(|major| major >= 590)
+}
+
+#[cfg(unix)]
+fn lesskey_compiles() -> bool {
+    let dir = tempdir().unwrap();
+    let source = dir.path().join("toggle.lesskey");
+    let compiled = dir.path().join("toggle.bin");
+    if std::fs::write(&source, b"#command\nS toggle-option \x10S\n").is_err() {
+        return false;
+    }
+    std::process::Command::new("lesskey")
+        .arg("-o")
+        .arg(&compiled)
+        .arg(&source)
+        .output()
+        .map(|output| output.status.success() && compiled.exists())
+        .unwrap_or(false)
 }
 
 #[cfg(unix)]
@@ -5781,6 +5816,37 @@ fn pager_keeps_word_wrap_and_explicit_width() {
         assert!(
             !markers_share_a_line(&screen),
             "expected --terminal-width=20 to wrap before the 40-column PTY edge: {screen:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+#[serial]
+fn pager_keeps_line_number_gutter_on_wrapped_lines() {
+    let long_line = format!("WRAPMARK{}TAILMARK\n", "x".repeat(50));
+    let tmp = tempdir().unwrap();
+    let path = tmp.path().join("long.txt");
+    std::fs::write(&path, long_line).unwrap();
+
+    for pager in [None, Some("builtin")] {
+        let screen = run_pager_session(
+            &[
+                "--paging=always",
+                "--style=numbers",
+                "--color=never",
+                path.to_str().unwrap(),
+            ],
+            &[],
+            pager,
+        );
+        let continuation = screen
+            .lines()
+            .find(|line| line.contains("TAILMARK"))
+            .unwrap_or("");
+        assert!(
+            continuation.starts_with(' ') && continuation.contains("TAILMARK"),
+            "expected the wrapped tail to stay indented under the line-number gutter: {screen:?}"
         );
     }
 }

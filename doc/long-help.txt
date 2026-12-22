@@ -70,7 +70,8 @@ Options:
       --wrap <mode>
           Specify the text-wrapping mode (*auto*, never, character, word). The '--terminal-width'
           option can be used in addition to control the output width. In 'less' and the builtin
-          pager, press 'S' to toggle line wrapping. '--wrap=never' and '-S' start with wrapping off.
+          pager, press 'S' to toggle line wrapping when the pager can wrap the same way bat would.
+          '--wrap=never' and '-S' start with wrapping off.
 
   -S, --chop-long-lines
           Truncate all lines longer than screen width. Alias for '--wrap=never'.

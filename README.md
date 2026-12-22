@@ -656,6 +656,8 @@ by setting the `BAT_PAGER` environment variable to "builtin".
 Press `S` in `less` or the builtin pager to toggle line wrapping. `--wrap=never` and the bat
 `-S` flag start with wrapping off. `w` keeps the `less` meaning of scrolling back one window.
 When `S` can toggle wrapping, `bat` leaves lines unwrapped and lets the pager wrap them.
+Line numbers, change markers, `--wrap=word`, and an explicit `--terminal-width` stay wrapped
+by `bat`, because the pager cannot reproduce those.
 
 If you want to use a different pager, you can either modify the `PAGER` variable or set the
 `BAT_PAGER` environment variable to override what is specified in `PAGER`.

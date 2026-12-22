@@ -97,18 +97,22 @@ impl Controller<'_> {
         };
 
         // less and the builtin pager own wrapping so `S` can toggle it at runtime.
-        // They cannot apply `--wrap=word` or an explicit `--terminal-width`/`BAT_WIDTH`,
-        // so the printer keeps wrapping in those cases.
+        // They cannot apply `--wrap=word`, an explicit `--terminal-width`/`BAT_WIDTH`,
+        // or the printer's continuation gutter, so the printer keeps wrapping then.
+        #[cfg(feature = "paging")]
         let defer_wrapping = match (&output_handle, &output_type_opt) {
             (None, Some(ot)) => {
                 ot.defers_wrapping()
                     && pager_can_apply_wrapping(
                         self.config.wrapping_mode,
                         self.config.explicit_term_width,
+                        printer_draws_wrap_gutter(self.config),
                     )
             }
             _ => false,
         };
+        #[cfg(not(feature = "paging"))]
+        let defer_wrapping = false;
 
         let stdout_identifier = if cfg!(windows) || attached_to_pager {
             None
@@ -408,9 +412,27 @@ impl Controller<'_> {
 }
 
 /// Whether the pager can apply the same wrapping the printer would.
-/// less and minus wrap on characters at the terminal width; they have no word wrap
-/// and they ignore bat's `--terminal-width` / `BAT_WIDTH`.
+/// less and minus wrap on characters at the terminal width; they have no word wrap,
+/// they ignore bat's `--terminal-width` / `BAT_WIDTH`, and they do not repeat the
+/// line-number or change-marker gutter on continuation lines.
 #[cfg(feature = "paging")]
-fn pager_can_apply_wrapping(wrapping_mode: WrappingMode, explicit_term_width: bool) -> bool {
-    !explicit_term_width && wrapping_mode != WrappingMode::Word
+fn pager_can_apply_wrapping(
+    wrapping_mode: WrappingMode,
+    explicit_term_width: bool,
+    wrap_gutter: bool,
+) -> bool {
+    !explicit_term_width && !wrap_gutter && wrapping_mode != WrappingMode::Word
+}
+
+/// Whether wrapped lines are printed with a left panel that continuation lines must repeat.
+#[cfg(feature = "paging")]
+fn printer_draws_wrap_gutter(config: &Config<'_>) -> bool {
+    if config.style_components.numbers() {
+        return true;
+    }
+    #[cfg(feature = "git")]
+    if config.style_components.changes() {
+        return true;
+    }
+    false
 }
