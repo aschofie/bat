@@ -2,7 +2,7 @@
 
 ## Features
 
-- Toggle line wrapping with `w` in the builtin pager (`--pager=builtin`). `--wrap=never` / `-S` start with wrapping off. The default pager remains `less`, see #1 (@aschofie)
+- Toggle line wrapping with `S` in the pager. `--wrap=never` / `-S` start with wrapping off. `w` still scrolls back one window in `less`, see #1 (@aschofie)
 - Map F# and Visual C++ project files (`.fsproj`, `.vcxproj`, `.vcxproj.filters`) to XML syntax highlighting, see #4256 (@Majkey25)
 - Map `.flake8`, `.pypirc` and `pip.conf` to INI syntax highlighting, see #4169 (@Harp404)
 - Map `.ignore` (read by ripgrep and fd) to Git Ignore syntax highlighting, see #4168 (@Harp404)

@@ -653,9 +653,9 @@ syntax, use (this mapping is already built in):
 set, `less` is used by default. You can also use bat's built-in pager with `--pager=builtin` or
 by setting the `BAT_PAGER` environment variable to "builtin".
 
-When the built-in pager is used, press `w` to toggle line wrapping. `--wrap=never` and `-S` start
-with wrapping off. With the default `less` pager, `w` keeps the `less` meaning of scrolling back
-one window.
+Press `S` in `less` or the builtin pager to toggle line wrapping. `--wrap=never` and the bat
+`-S` flag start with wrapping off. `w` keeps the `less` meaning of scrolling back one window.
+When `S` can toggle wrapping, `bat` leaves lines unwrapped and lets the pager wrap them.
 
 If you want to use a different pager, you can either modify the `PAGER` variable or set the
 `BAT_PAGER` environment variable to override what is specified in `PAGER`.

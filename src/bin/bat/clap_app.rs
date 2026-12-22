@@ -234,9 +234,9 @@ pub fn build_app(interactive_output: bool) -> Command {
                 .help("Specify the text-wrapping mode (*auto*, never, character, word).")
                 .long_help("Specify the text-wrapping mode (*auto*, never, character, word). \
                            The '--terminal-width' option can be used in addition to \
-                           control the output width. When using '--pager=builtin', \
-                           press 'w' in the pager to toggle line wrapping. '--wrap=never' \
-                           and '-S' start with wrapping off."),
+                           control the output width. In 'less' and the builtin pager, \
+                           press 'S' to toggle line wrapping. '--wrap=never' and '-S' \
+                           start with wrapping off."),
         )
         .arg(
             Arg::new("chop-long-lines")
@@ -398,7 +398,7 @@ pub fn build_app(interactive_output: bool) -> Command {
                     "Determine which pager is used. This option will override the \
                     PAGER and BAT_PAGER environment variables. The default pager is 'less'. \
                     If you provide '--pager=builtin', use the built-in 'minus' pager. \
-                    In the builtin pager, press 'w' to toggle line wrapping \
+                    Press 'S' in 'less' or the builtin pager to toggle line wrapping \
                     ('--wrap=never' or '-S' starts with wrapping off). \
                     To control when the pager is used, see the '--paging' option. \
                     Example: '--pager \"less -RF\"'."

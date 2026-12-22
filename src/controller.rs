@@ -94,7 +94,7 @@ impl Controller<'_> {
             (None, None) => false,
         };
 
-        // Builtin pager owns wrapping so `w` can toggle it at runtime.
+        // less and the builtin pager own wrapping so `S` can toggle it at runtime.
         let defer_wrapping = match (&output_handle, &output_type_opt) {
             (None, Some(ot)) => ot.defers_wrapping(),
             _ => false,
