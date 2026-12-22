@@ -5717,6 +5717,39 @@ fn default_less_pager_s_toggles_wrapping() {
 }
 
 #[cfg(unix)]
+#[test]
+#[serial]
+fn less_pager_with_option_terminator_shows_piped_output() {
+    if !less_can_install_wrap_toggle() {
+        return;
+    }
+
+    let tmp = tempdir().unwrap();
+    let path = tmp.path().join("short.txt");
+    std::fs::write(&path, "WRAPMARK\n").unwrap();
+
+    let screen = run_pager_session(
+        &[
+            "--paging=always",
+            "--pager=less -R --",
+            "--style=plain",
+            "--color=never",
+            path.to_str().unwrap(),
+        ],
+        &[],
+        None,
+    );
+    assert!(
+        screen.contains("WRAPMARK"),
+        "expected less to show bat's piped output when the pager command ends with --: {screen:?}"
+    );
+    assert!(
+        !screen.contains("No such file"),
+        "key-file options must stay before the less option terminator: {screen:?}"
+    );
+}
+
+#[cfg(unix)]
 fn less_can_install_wrap_toggle() -> bool {
     let Ok(version) = std::process::Command::new("less").arg("--version").output() else {
         return false;

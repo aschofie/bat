@@ -301,6 +301,16 @@ impl OutputType {
             // or bats '--pager' command line option.
             let replace_arguments_to_less = pager.source == PagerSource::EnvVarPager;
             let less_version = retrieve_less_version(&pager.bin);
+            // `--` ends less options. Arguments bat appends after that terminator would be
+            // opened as filenames instead of being read as options.
+            let preserved_args = !(args.is_empty() || replace_arguments_to_less);
+            let option_end = if preserved_args {
+                args.iter()
+                    .position(|arg| arg == "--")
+                    .unwrap_or(args.len())
+            } else {
+                0
+            };
             // When bat replaces PAGER arguments, a user `-k` in that string is not passed on.
             // `$LESS` is still read by less, including key-file options such as `-kFILE`.
             let user_set_lesskey = std::env::var_os("LESSKEY").is_some()
@@ -347,7 +357,7 @@ impl OutputType {
                     }
                 }
             } else {
-                p.args(args);
+                p.args(&args[..option_end]);
             }
             p.env("LESSCHARSET", "UTF-8");
 
@@ -372,6 +382,9 @@ impl OutputType {
                     lesskey_path = Some(key.path().clone());
                     defers_wrapping = true;
                 }
+            }
+            if preserved_args {
+                p.args(&args[option_end..]);
             }
         } else {
             p.args(args);
