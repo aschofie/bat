@@ -94,6 +94,12 @@ impl Controller<'_> {
             (None, None) => false,
         };
 
+        // less and the builtin pager own wrapping so `S` can toggle it at runtime.
+        let defer_wrapping = match (&output_handle, &output_type_opt) {
+            (None, Some(ot)) => ot.defers_wrapping(),
+            _ => false,
+        };
+
         let stdout_identifier = if cfg!(windows) || attached_to_pager {
             None
         } else {
@@ -118,10 +124,24 @@ impl Controller<'_> {
             let identifier = stdout_identifier.as_ref();
             let is_first = !printed_any;
             let result = if input.is_stdin() {
-                self.print_input(input, &mut writer, io::stdin().lock(), identifier, is_first)
+                self.print_input(
+                    input,
+                    &mut writer,
+                    io::stdin().lock(),
+                    identifier,
+                    is_first,
+                    defer_wrapping,
+                )
             } else {
                 // Use dummy stdin since stdin is actually not used (#1902)
-                self.print_input(input, &mut writer, io::empty(), identifier, is_first)
+                self.print_input(
+                    input,
+                    &mut writer,
+                    io::empty(),
+                    identifier,
+                    is_first,
+                    defer_wrapping,
+                )
             };
             if matches!(result, Ok(true)) {
                 printed_any = true;
@@ -153,6 +173,7 @@ impl Controller<'_> {
         stdin: R,
         stdout_identifier: Option<&Identifier>,
         is_first: bool,
+        defer_wrapping: bool,
     ) -> Result<bool> {
         let mut opened_input = {
             #[cfg(feature = "lessopen")]
@@ -195,6 +216,15 @@ impl Controller<'_> {
             None
         };
 
+        let mut deferred_config;
+        let print_config = if defer_wrapping {
+            deferred_config = self.config.clone();
+            deferred_config.wrapping_mode = crate::wrapping::WrappingMode::NoWrapping(true);
+            &deferred_config
+        } else {
+            self.config
+        };
+
         let mut printer: Box<dyn Printer> = if self.config.loop_through {
             if self.config.language.is_some() {
                 self.assets.get_syntax(
@@ -204,10 +234,10 @@ impl Controller<'_> {
                     &self.config.syntax_mapping,
                 )?;
             }
-            Box::new(SimplePrinter::new(self.config))
+            Box::new(SimplePrinter::new(print_config))
         } else {
             Box::new(InteractivePrinter::new(
-                self.config,
+                print_config,
                 self.assets,
                 &mut opened_input,
                 #[cfg(feature = "git")]

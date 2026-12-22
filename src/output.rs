@@ -1,9 +1,17 @@
 use std::fmt;
 use std::io;
 #[cfg(feature = "paging")]
-use std::process::Child;
+use std::path::PathBuf;
+#[cfg(feature = "paging")]
+use std::process::{Child, Command, Stdio};
+#[cfg(feature = "paging")]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(feature = "paging")]
+use std::sync::Arc;
 #[cfg(feature = "paging")]
 use std::thread::{spawn, JoinHandle};
+#[cfg(feature = "paging")]
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::*;
 #[cfg(feature = "paging")]
@@ -19,10 +27,35 @@ pub struct BuiltinPager {
     handle: Option<JoinHandle<Result<()>>>,
 }
 
+/// Whether the builtin pager should start with line wrapping enabled.
+///
+/// `--wrap=never` / `-S` map to [`WrappingMode::NoWrapping(true)`](WrappingMode::NoWrapping).
+/// Auto mode can also disable wrapping (`NoWrapping(false)`), for example with `--style=plain`.
+#[cfg(feature = "paging")]
+fn builtin_pager_starts_with_wrapping(wrapping_mode: WrappingMode) -> bool {
+    !matches!(wrapping_mode, WrappingMode::NoWrapping(_))
+}
+
+/// Toggle tracked wrap state and return the minus event that applies it.
+///
+/// `InputEvent::HorizontalScroll(val)` sets minus line wrapping to `val`.
+#[cfg(feature = "paging")]
+fn toggle_builtin_pager_wrap(wrapping: &AtomicBool) -> minus::input::InputEvent {
+    let previously_wrapping = wrapping.fetch_xor(true, Ordering::SeqCst);
+    minus::input::InputEvent::HorizontalScroll(!previously_wrapping)
+}
+
 #[cfg(feature = "paging")]
 impl BuiltinPager {
-    fn new() -> Self {
+    fn new(wrapping_mode: WrappingMode) -> Result<Self> {
         let pager = minus::Pager::new();
+
+        let wrap_lines = builtin_pager_starts_with_wrapping(wrapping_mode);
+        if !wrap_lines {
+            // `horizontal_scroll(true)` disables wrapping so long lines can be scrolled.
+            pager.horizontal_scroll(true)?;
+        }
+        let wrapping = Arc::new(AtomicBool::new(wrap_lines));
 
         let mut input_register = minus::input::HashedEventRegister::default();
         minus::input::generate_default_bindings(&mut input_register);
@@ -32,6 +65,19 @@ impl BuiltinPager {
         input_register.add_key_events(&["end"], |_, _| {
             minus::input::InputEvent::UpdateUpperMark(usize::MAX)
         });
+
+        // `S` toggles wrapping. `w` is left alone: in `less`, `w` scrolls back one window.
+        // Keep Ctrl+H in sync with the same tracked state so the two bindings cannot drift
+        // apart. Default minus already toggles on Ctrl+H, but bat cannot read minus's
+        // crate-private wrap flag.
+        let wrapping_for_s = wrapping.clone();
+        input_register.add_key_events(&["S"], move |_, _| {
+            toggle_builtin_pager_wrap(&wrapping_for_s)
+        });
+        input_register.add_key_events(&["c-h", "c-s-h"], move |_, _| {
+            toggle_builtin_pager_wrap(&wrapping)
+        });
+
         pager
             .set_input_classifier(Box::new(input_register))
             .expect("failed to set input classifier on newly created pager");
@@ -42,7 +88,7 @@ impl BuiltinPager {
                 minus::dynamic_paging(pager).map_err(Error::from)
             }))
         };
-        Self { pager, handle }
+        Ok(Self { pager, handle })
     }
 }
 
@@ -63,13 +109,85 @@ enum SingleScreenAction {
     Nothing,
 }
 
+/// An external pager process. `less` can own wrapping, so bat may leave lines unwrapped
+/// and bind `S` to toggle chop-long-lines.
+#[cfg(feature = "paging")]
+#[derive(Debug)]
+pub struct ExternalPager {
+    child: Child,
+    defers_wrapping: bool,
+    lesskey_path: Option<PathBuf>,
+}
+
 #[derive(Debug)]
 pub enum OutputType {
     #[cfg(feature = "paging")]
-    Pager(Child),
+    Pager(ExternalPager),
     #[cfg(feature = "paging")]
     BuiltinPager(BuiltinPager),
     Stdout(io::Stdout),
+}
+
+/// A lesskey binding for `S`, either compiled for `-k` or source for `--lesskey-src`.
+#[cfg(feature = "paging")]
+enum LessWrapToggleKey {
+    Binary(PathBuf),
+    Source(PathBuf),
+}
+
+#[cfg(feature = "paging")]
+impl LessWrapToggleKey {
+    fn path(&self) -> &PathBuf {
+        match self {
+            Self::Binary(path) | Self::Source(path) => path,
+        }
+    }
+}
+
+/// Build a lesskey file that binds `S` to toggle chop-long-lines.
+///
+/// `^P` in the extra string suppresses the "press RETURN" prompt so one keypress toggles.
+/// `-k` requires a compiled lesskey file. `less` 590+ can take the source with `--lesskey-src`.
+#[cfg(feature = "paging")]
+fn write_less_wrap_toggle_key(less_version: Option<&LessVersion>) -> Option<LessWrapToggleKey> {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let source_path =
+        std::env::temp_dir().join(format!("bat-lesskey-{}-{}", std::process::id(), stamp));
+    // toggle-option extra string: Ctrl-P, then the short option letter S.
+    let source = b"#command\nS toggle-option \x10S\n";
+    if std::fs::write(&source_path, source).is_err() {
+        return None;
+    }
+
+    let compiled_path = source_path.with_extension("bin");
+    let compiled = Command::new("lesskey")
+        .arg("-o")
+        .arg(&compiled_path)
+        .arg(&source_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .ok()
+        .filter(|status| status.success() && compiled_path.exists());
+
+    if compiled.is_some() {
+        let _ = std::fs::remove_file(&source_path);
+        return Some(LessWrapToggleKey::Binary(compiled_path));
+    }
+
+    // `--lesskey-src` was added in less 590. Do not pass a source file to `-k`.
+    match less_version {
+        Some(LessVersion::Less(version)) if *version >= 590 => {
+            Some(LessWrapToggleKey::Source(source_path))
+        }
+        _ => {
+            let _ = std::fs::remove_file(&source_path);
+            None
+        }
+    }
 }
 
 impl OutputType {
@@ -97,8 +215,6 @@ impl OutputType {
         pager_from_config: Option<&str>,
     ) -> Result<Self> {
         use crate::pager::{self, PagerKind, PagerSource};
-        use std::process::{Command, Stdio};
-
         let pager_opt =
             pager::get_pager(pager_from_config).map_err(|_| "Could not parse pager command.")?;
 
@@ -112,7 +228,7 @@ impl OutputType {
         }
 
         if pager.kind == PagerKind::Builtin {
-            return Ok(OutputType::BuiltinPager(BuiltinPager::new()));
+            return Ok(OutputType::BuiltinPager(BuiltinPager::new(wrapping_mode)?));
         }
 
         let resolved_path = match grep_cli::resolve_binary(&pager.bin) {
@@ -126,8 +242,10 @@ impl OutputType {
             }
         };
 
-        let mut p = Command::new(resolved_path);
+        let mut p = Command::new(&resolved_path);
         let args = pager.args;
+        let mut defers_wrapping = false;
+        let mut lesskey_path = None;
 
         if pager.kind == PagerKind::Less {
             // less needs to be called with the '-R' option in order to properly interpret the
@@ -137,6 +255,14 @@ impl OutputType {
             // We only do this for PAGER (as it is not specific to 'bat'), not for BAT_PAGER
             // or bats '--pager' command line option.
             let replace_arguments_to_less = pager.source == PagerSource::EnvVarPager;
+            let less_version = retrieve_less_version(&pager.bin);
+            // When bat replaces PAGER arguments, a user `-k` in that string is not passed on.
+            let user_set_lesskey = std::env::var_os("LESSKEY").is_some()
+                || std::env::var_os("LESSKEYIN").is_some()
+                || (!replace_arguments_to_less
+                    && args
+                        .iter()
+                        .any(|arg| arg == "-k" || arg.starts_with("--lesskey")));
 
             if args.is_empty() || replace_arguments_to_less {
                 p.arg("-R"); // Short version of --RAW-CONTROL-CHARS for maximum compatibility
@@ -147,8 +273,6 @@ impl OutputType {
                 if wrapping_mode == WrappingMode::NoWrapping(true) {
                     p.arg("-S"); // Short version of --chop-long-lines for compatibility
                 }
-
-                let less_version = retrieve_less_version(&pager.bin);
 
                 // Ensures that 'less' quits together with 'bat'
                 // The BusyBox version of less does not support -K
@@ -184,20 +308,46 @@ impl OutputType {
             #[cfg(feature = "lessopen")]
             // Ensures that 'less' does not preprocess input again if '$LESSOPEN' is set.
             p.arg("--no-lessopen");
+
+            // Bind S when the user has not already chosen a lesskey file. `-k` is additive
+            // on current less, so a user's default lesskey file is left in place.
+            // Only then leave lines unwrapped, so `S` can toggle wrapping in less.
+            if !user_set_lesskey {
+                if let Some(key) = write_less_wrap_toggle_key(less_version.as_ref()) {
+                    match &key {
+                        LessWrapToggleKey::Binary(path) => {
+                            p.arg("-k");
+                            p.arg(path);
+                        }
+                        LessWrapToggleKey::Source(path) => {
+                            p.arg(format!("--lesskey-src={}", path.display()));
+                        }
+                    }
+                    lesskey_path = Some(key.path().clone());
+                    defers_wrapping = true;
+                }
+            }
         } else {
             p.args(args);
         };
 
-        Ok(p.stdin(Stdio::piped())
-            .spawn()
-            .map(OutputType::Pager)
-            .unwrap_or_else(|_| {
+        Ok(match p.stdin(Stdio::piped()).spawn() {
+            Ok(child) => OutputType::Pager(ExternalPager {
+                child,
+                defers_wrapping,
+                lesskey_path,
+            }),
+            Err(_) => {
+                if let Some(path) = lesskey_path {
+                    let _ = std::fs::remove_file(path);
+                }
                 crate::bat_warning!(
                     "Pager '{}' not found, outputting to stdout instead",
                     &pager.bin
                 );
                 OutputType::stdout()
-            }))
+            }
+        })
     }
 
     pub(crate) fn stdout() -> Self {
@@ -214,11 +364,28 @@ impl OutputType {
         false
     }
 
+    /// `less` and the builtin pager wrap (and can toggle wrapping) themselves, so bat
+    /// must not pre-wrap the text it sends to those pagers.
+    #[cfg(feature = "paging")]
+    pub(crate) fn defers_wrapping(&self) -> bool {
+        match self {
+            OutputType::BuiltinPager(_) => true,
+            OutputType::Pager(pager) => pager.defers_wrapping,
+            OutputType::Stdout(_) => false,
+        }
+    }
+
+    #[cfg(not(feature = "paging"))]
+    pub(crate) fn defers_wrapping(&self) -> bool {
+        false
+    }
+
     pub fn handle<'a>(&'a mut self) -> Result<OutputHandle<'a>> {
         Ok(match *self {
             #[cfg(feature = "paging")]
-            OutputType::Pager(ref mut command) => OutputHandle::IoWrite(
-                command
+            OutputType::Pager(ref mut pager) => OutputHandle::IoWrite(
+                pager
+                    .child
                     .stdin
                     .as_mut()
                     .ok_or("Could not open stdin for pager")?,
@@ -234,8 +401,11 @@ impl OutputType {
 impl Drop for OutputType {
     fn drop(&mut self) {
         match *self {
-            OutputType::Pager(ref mut command) => {
-                let _ = command.wait();
+            OutputType::Pager(ref mut pager) => {
+                let _ = pager.child.wait();
+                if let Some(path) = pager.lesskey_path.take() {
+                    let _ = std::fs::remove_file(path);
+                }
             }
             OutputType::BuiltinPager(ref mut pager) => {
                 if let Some(handle) = pager.handle.take() {
@@ -265,5 +435,41 @@ impl OutputHandle<'_> {
             Self::IoWrite(handle) => handle.flush().map_err(Into::into),
             Self::FmtWrite(_) => Ok(()),
         }
+    }
+}
+
+#[cfg(all(test, feature = "paging"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtin_pager_wrap_starts_off_when_wrapping_disabled() {
+        assert!(!builtin_pager_starts_with_wrapping(
+            WrappingMode::NoWrapping(true)
+        ));
+        assert!(!builtin_pager_starts_with_wrapping(
+            WrappingMode::NoWrapping(false)
+        ));
+    }
+
+    #[test]
+    fn builtin_pager_wrap_starts_on_for_character_and_word_wrap() {
+        assert!(builtin_pager_starts_with_wrapping(WrappingMode::Character));
+        assert!(builtin_pager_starts_with_wrapping(WrappingMode::Word));
+    }
+
+    #[test]
+    fn toggling_wrap_flips_horizontal_scroll_event() {
+        let wrapping = AtomicBool::new(true);
+        assert_eq!(
+            toggle_builtin_pager_wrap(&wrapping),
+            minus::input::InputEvent::HorizontalScroll(false)
+        );
+        assert!(!wrapping.load(Ordering::SeqCst));
+        assert_eq!(
+            toggle_builtin_pager_wrap(&wrapping),
+            minus::input::InputEvent::HorizontalScroll(true)
+        );
+        assert!(wrapping.load(Ordering::SeqCst));
     }
 }

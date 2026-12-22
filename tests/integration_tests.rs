@@ -15,7 +15,9 @@ mod unix {
     pub use std::time::{Duration, Instant};
 
     pub use assert_cmd::assert::OutputAssertExt;
-    pub use nix::pty::{openpty, OpenptyResult};
+    pub use nix::pty::{openpty, OpenptyResult, Winsize};
+    pub use std::os::fd::AsRawFd;
+    pub use std::os::unix::process::CommandExt;
     pub use wait_timeout::ChildExt;
 
     pub const SAFE_CHILD_PROCESS_CREATION_TIME: Duration = Duration::from_millis(100);
@@ -5450,6 +5452,276 @@ fn s_flag_respected_with_paging_always() {
             .stdout(predicate::str::contains("abcdefghigklmnopqrstuvxyzabcdefghigklmnopqrstuvxyzabcdefghigklmnopqrstuvxyzabcdefghigklmnopqrstuvxyz").normalize())
             .stderr("");
     });
+}
+
+#[cfg(unix)]
+fn strip_ansi_codes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for c in chars.by_ref() {
+                    if c.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        if c != '\r' {
+            out.push(c);
+        }
+    }
+    out
+}
+
+#[cfg(unix)]
+fn make_controlling_terminal(fd: i32) -> std::io::Result<()> {
+    unsafe extern "C" {
+        fn setsid() -> i32;
+        fn ioctl(fd: i32, request: u64, ...) -> i32;
+    }
+    if unsafe { setsid() } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // Linux and macOS use different TIOCSCTTY request numbers.
+    #[cfg(target_os = "macos")]
+    let request = 0x2000_7461;
+    #[cfg(not(target_os = "macos"))]
+    let request = 0x540E;
+    if unsafe { ioctl(fd, request, 0) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn run_pager_session(args: &[&str], keys: &[&[u8]], pager: Option<&str>) -> String {
+    let winsize = Winsize {
+        ws_row: 24,
+        ws_col: 40,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    let OpenptyResult { master, slave } = openpty(&winsize, None).unwrap();
+    let mut master = File::from(master);
+    let slave = File::from(slave);
+
+    let mut command = bat_raw_command();
+    command
+        .args(args)
+        .env("TERM", "xterm-256color")
+        .stdin(slave.try_clone().unwrap())
+        .stdout(slave.try_clone().unwrap())
+        .stderr(Stdio::piped());
+    if let Some(pager) = pager {
+        command.env("BAT_PAGER", pager);
+    }
+    // less reads keys from /dev/tty, so the PTY must be the controlling terminal.
+    let slave_fd = slave.as_raw_fd();
+    unsafe {
+        command.pre_exec(move || make_controlling_terminal(slave_fd));
+    }
+    let mut child = command.spawn().unwrap();
+
+    let start = Instant::now();
+    let mut stdout = Vec::new();
+    loop {
+        stdout.extend(read_pty_output(&mut master));
+        let text = String::from_utf8_lossy(&stdout);
+        if strip_ansi_codes(&text).contains("WRAPMARK") {
+            break;
+        }
+        if child.try_wait().unwrap().is_some() {
+            break;
+        }
+        if start.elapsed() > CHILD_WAIT_TIMEOUT {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("pager did not show content: {text:?}");
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    let mut latest = strip_ansi_codes(&String::from_utf8_lossy(&stdout));
+    for key in keys {
+        master.write_all(key).unwrap();
+        master.flush().unwrap();
+        // Keep only the redraw after the keypress. Earlier wrapped output can still
+        // contain the tail of a long line even after wrapping is turned off.
+        let start = Instant::now();
+        let mut redraw = Vec::new();
+        loop {
+            redraw.extend(read_pty_output(&mut master));
+            let text = strip_ansi_codes(&String::from_utf8_lossy(&redraw));
+            if text.contains("WRAPMARK") {
+                latest = text;
+                break;
+            }
+            if start.elapsed() > CHILD_WAIT_TIMEOUT {
+                panic!("pager did not redraw after keypress: {text:?}");
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    master.write_all(b"q").unwrap();
+    master.flush().unwrap();
+
+    let start = Instant::now();
+    loop {
+        stdout.extend(read_pty_output(&mut master));
+        if child.try_wait().unwrap().is_some() {
+            break;
+        }
+        if start.elapsed() > CHILD_WAIT_TIMEOUT {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("pager did not exit after q");
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    latest
+}
+
+#[cfg(unix)]
+fn run_builtin_pager_session(args: &[&str], keys: &[&[u8]]) -> String {
+    run_pager_session(args, keys, Some("builtin"))
+}
+
+#[cfg(unix)]
+#[test]
+#[serial]
+fn builtin_pager_wraps_long_lines_by_default() {
+    let long_line = format!("WRAPMARK{}TAILMARK\n", "x".repeat(50));
+    let tmp = tempdir().unwrap();
+    let path = tmp.path().join("long.txt");
+    std::fs::write(&path, long_line).unwrap();
+
+    let screen = run_builtin_pager_session(
+        &[
+            "--paging=always",
+            "--pager=builtin",
+            "--wrap=character",
+            "--style=plain",
+            "--color=never",
+            path.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(
+        screen.contains("WRAPMARK") && screen.contains("TAILMARK"),
+        "expected wrapped builtin pager output to show both ends of the long line: {screen:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+#[serial]
+fn builtin_pager_wrap_never_starts_unwrapped_and_s_toggles() {
+    let long_line = format!("WRAPMARK{}TAILMARK\n", "x".repeat(50));
+    let tmp = tempdir().unwrap();
+    let path = tmp.path().join("long.txt");
+    std::fs::write(&path, long_line).unwrap();
+
+    let unwrapped = run_builtin_pager_session(
+        &[
+            "--paging=always",
+            "--pager=builtin",
+            "--wrap=never",
+            "--style=plain",
+            "--color=never",
+            path.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(
+        unwrapped.contains("WRAPMARK"),
+        "expected start of long line: {unwrapped:?}"
+    );
+    assert!(
+        !unwrapped.contains("TAILMARK"),
+        "wrap=never should start with wrapping off so the tail is off-screen: {unwrapped:?}"
+    );
+
+    let toggled = run_builtin_pager_session(
+        &[
+            "--paging=always",
+            "--pager=builtin",
+            "--wrap=never",
+            "--style=plain",
+            "--color=never",
+            path.to_str().unwrap(),
+        ],
+        &[b"S"],
+    );
+    assert!(
+        toggled.contains("TAILMARK"),
+        "pressing S should enable wrapping and reveal the tail: {toggled:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+#[serial]
+fn default_less_pager_s_toggles_wrapping() {
+    if std::process::Command::new("less")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        return;
+    }
+
+    let long_line = format!("WRAPMARK{}TAILMARK\n", "x".repeat(50));
+    let tmp = tempdir().unwrap();
+    let path = tmp.path().join("long.txt");
+    std::fs::write(&path, long_line).unwrap();
+
+    let wrapped = run_pager_session(
+        &[
+            "--paging=always",
+            "--wrap=character",
+            "--style=plain",
+            "--color=never",
+            path.to_str().unwrap(),
+        ],
+        &[],
+        None,
+    );
+    assert!(
+        wrapped.contains("WRAPMARK") && wrapped.contains("TAILMARK"),
+        "expected default less pager to wrap the long line: {wrapped:?}"
+    );
+
+    let chopped = run_pager_session(
+        &[
+            "--paging=always",
+            "--wrap=character",
+            "--style=plain",
+            "--color=never",
+            path.to_str().unwrap(),
+        ],
+        &[b"S"],
+        None,
+    );
+    assert!(
+        chopped.contains("WRAPMARK"),
+        "expected start of long line: {chopped:?}"
+    );
+    assert!(
+        !chopped.contains("TAILMARK"),
+        "pressing S should chop the long line so the tail is off-screen: {chopped:?}"
+    );
 }
 
 #[test]
