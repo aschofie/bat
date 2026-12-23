@@ -5433,6 +5433,211 @@ fn wrap_never_flag_respected_with_paging_always() {
     });
 }
 
+#[cfg(unix)]
+fn wait_for_pager_marker(master: &mut File, stdout: &mut Vec<u8>, marker: &str, start: Instant) {
+    loop {
+        stdout.extend(read_pty_output(master));
+        if String::from_utf8_lossy(stdout).contains(marker) {
+            return;
+        }
+        if start.elapsed() > CHILD_WAIT_TIMEOUT {
+            panic!(
+                "timed out waiting for {marker}: {}",
+                String::from_utf8_lossy(stdout)
+            );
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(unix)]
+fn run_builtin_pager_session(args: &[&str], keys: &[&[u8]]) -> Vec<String> {
+    let winsize = nix::pty::Winsize {
+        ws_row: 24,
+        ws_col: 40,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    let OpenptyResult { master, slave } = openpty(&winsize, None).unwrap();
+    let mut master = File::from(master);
+    let slave = File::from(slave);
+
+    let mut command = bat_raw_command();
+    command
+        .args(args)
+        .env("TERM", "xterm-256color")
+        .env("BAT_PAGER", "builtin")
+        .stdin(slave.try_clone().unwrap())
+        .stdout(slave.try_clone().unwrap())
+        .stderr(Stdio::piped());
+    // The builtin pager reads keys from the terminal, so the PTY must be controlling.
+    let slave_fd = {
+        use std::os::fd::AsRawFd;
+        slave.as_raw_fd()
+    };
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        command.pre_exec(move || {
+            if nix::libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if nix::libc::ioctl(slave_fd, nix::libc::TIOCSCTTY as _, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = command.spawn().unwrap();
+
+    let start = Instant::now();
+    let mut stdout = Vec::new();
+    let mut screens = Vec::new();
+    wait_for_pager_marker(&mut master, &mut stdout, "WRAPMARK", start);
+    screens.push(String::from_utf8_lossy(&stdout).into_owned());
+
+    for key in keys {
+        let before = stdout.len();
+        master.write_all(key).unwrap();
+        // The redraw after a toggle is a new burst of output. Wait until that
+        // burst arrives instead of sending the next key on a timer.
+        loop {
+            stdout.extend(read_pty_output(&mut master));
+            if stdout.len() > before {
+                break;
+            }
+            if start.elapsed() > CHILD_WAIT_TIMEOUT {
+                panic!(
+                    "timed out waiting for the pager to redraw: {}",
+                    String::from_utf8_lossy(&stdout)
+                );
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        screens.push(String::from_utf8_lossy(&stdout[before..]).into_owned());
+    }
+
+    master.write_all(b"q").unwrap();
+    let status = loop {
+        stdout.extend(read_pty_output(&mut master));
+        if let Some(status) = child.try_wait().unwrap() {
+            stdout.extend(read_pty_output(&mut master));
+            break status;
+        }
+        if start.elapsed() > CHILD_WAIT_TIMEOUT {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!(
+                "builtin pager did not exit: {}",
+                String::from_utf8_lossy(&stdout)
+            );
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    let mut stderr = String::new();
+    if let Some(mut pipe) = child.stderr.take() {
+        use std::io::Read;
+        pipe.read_to_string(&mut stderr).unwrap();
+    }
+    assert!(
+        status.success(),
+        "builtin pager exited with {status}: {stderr}"
+    );
+    assert!(stderr.is_empty(), "builtin pager wrote to stderr: {stderr}");
+    screens
+}
+
+#[cfg(unix)]
+#[test]
+#[serial]
+fn builtin_pager_s_toggles_wrapping_after_chop() {
+    let long_line = format!("WRAPMARK{}TAILMARK\n", "x".repeat(50));
+    let tmp = tempdir().unwrap();
+    let path = tmp.path().join("long.txt");
+    std::fs::write(&path, long_line).unwrap();
+
+    let chopped = run_builtin_pager_session(
+        &[
+            "--paging=always",
+            "--pager=builtin",
+            "-S",
+            "--style=plain",
+            "--color=never",
+            "--theme=ansi",
+            path.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(
+        chopped[0].contains("WRAPMARK"),
+        "expected chopped line start: {chopped:?}"
+    );
+    assert!(
+        !chopped[0].contains("TAILMARK"),
+        "expected -S to keep the tail off a 40-column screen: {chopped:?}"
+    );
+
+    let screens = run_builtin_pager_session(
+        &[
+            "--paging=always",
+            "--pager=builtin",
+            "-S",
+            "--style=plain",
+            "--color=never",
+            "--theme=ansi",
+            path.to_str().unwrap(),
+        ],
+        &[b"S", b"\x08"],
+    );
+    assert!(
+        !screens[0].contains("TAILMARK"),
+        "expected the first screen to stay chopped: {screens:?}"
+    );
+    assert!(
+        screens[1].contains("TAILMARK"),
+        "pressing S should wrap the chopped line and reveal the tail: {screens:?}"
+    );
+    assert!(
+        screens[2].contains("WRAPMARK") && !screens[2].contains("TAILMARK"),
+        "pressing Ctrl+H should chop the line again: {screens:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+#[serial]
+fn builtin_pager_wrap_never_shows_utf8_grid() {
+    // The default grid draws `─`. minus used to panic while chopping that line,
+    // which left the builtin pager blank and waiting.
+    let tmp = tempdir().unwrap();
+    let path = tmp.path().join("sample.jsonl");
+    let long = format!("WRAPMARK{}TAILMARK", "x".repeat(50));
+    std::fs::write(&path, format!("{{\"text\":\"{long}\"}}\n")).unwrap();
+
+    let screens = run_builtin_pager_session(
+        &[
+            "--paging=always",
+            "--pager=builtin",
+            "--wrap=never",
+            "--color=never",
+            "--theme=ansi",
+            path.to_str().unwrap(),
+        ],
+        &[b"S"],
+    );
+    assert!(
+        screens[0].contains("WRAPMARK"),
+        "expected the JSONL line to be drawn: {screens:?}"
+    );
+    assert!(
+        !screens[0].contains("panicked"),
+        "builtin pager panicked while chopping UTF-8: {screens:?}"
+    );
+    assert!(
+        screens[1].contains("TAILMARK"),
+        "pressing S should reveal the chopped tail: {screens:?}"
+    );
+}
+
 #[test]
 #[serial]
 fn s_flag_respected_with_paging_always() {

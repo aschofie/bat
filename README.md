@@ -653,6 +653,11 @@ syntax, use (this mapping is already built in):
 set, `less` is used by default. You can also use bat's built-in pager with `--pager=builtin` or
 by setting the `BAT_PAGER` environment variable to "builtin".
 
+`--wrap=never` and `-S` start with long lines chopped. In the builtin pager, press `S` to
+toggle wrapping. In `less`, press `-S` and then Enter. Other wrapping modes stay wrapped by
+`bat`, so the pager does not need to reproduce word wrapping, `--terminal-width`, or the
+line-number gutter.
+
 If you want to use a different pager, you can either modify the `PAGER` variable or set the
 `BAT_PAGER` environment variable to override what is specified in `PAGER`.
 

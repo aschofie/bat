@@ -2,6 +2,8 @@
 
 ## Features
 
+- Toggle line wrapping in the builtin pager with `S` after starting with `--wrap=never` or `-S`. `less` already toggles wrapping with `-S`, see #3 (@aschofie)
+
 - Map F# and Visual C++ project files (`.fsproj`, `.vcxproj`, `.vcxproj.filters`) to XML syntax highlighting, see #4256 (@Majkey25)
 - Map `.flake8`, `.pypirc` and `pip.conf` to INI syntax highlighting, see #4169 (@Harp404)
 - Map `.ignore` (read by ripgrep and fd) to Git Ignore syntax highlighting, see #4168 (@Harp404)
@@ -12,6 +14,7 @@
 
 ## Bugfixes
 
+- Keep the builtin pager from hanging when `--wrap=never` displays UTF-8 text, including the default grid on JSON and JSONL, see #3 (@aschofie)
 - Treat an empty `BAT_STYLE`, `BAT_TABS`, `BAT_WIDTH` or `BAT_PAGING` as unset instead of passing an empty option value that makes `bat` exit with an error, see #4295 (@lejeprince)
 - Ignore `#` comments after an option in the config file and `BAT_OPTS` on Windows, so the words of the comment are not read as file names, see #4300 (@sevenv1)
 - Avoid an empty leading line when a character wider than the terminal line (e.g. a double-width character at `--terminal-width=1`) wraps with `--wrap=character` or `--wrap=word`, see #4272 (@BlueX888)
