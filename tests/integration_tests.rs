@@ -5434,7 +5434,24 @@ fn wrap_never_flag_respected_with_paging_always() {
 }
 
 #[cfg(unix)]
-fn run_builtin_pager_session(args: &[&str], keys: &[&[u8]]) -> String {
+fn wait_for_pager_marker(master: &mut File, stdout: &mut Vec<u8>, marker: &str, start: Instant) {
+    loop {
+        stdout.extend(read_pty_output(master));
+        if String::from_utf8_lossy(stdout).contains(marker) {
+            return;
+        }
+        if start.elapsed() > CHILD_WAIT_TIMEOUT {
+            panic!(
+                "timed out waiting for {marker}: {}",
+                String::from_utf8_lossy(stdout)
+            );
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(unix)]
+fn run_builtin_pager_session(args: &[&str], keys: &[&[u8]]) -> Vec<String> {
     let winsize = nix::pty::Winsize {
         ws_row: 24,
         ws_col: 40,
@@ -5474,26 +5491,37 @@ fn run_builtin_pager_session(args: &[&str], keys: &[&[u8]]) -> String {
 
     let start = Instant::now();
     let mut stdout = Vec::new();
-    let mut keys = keys.iter();
-    let mut sent_quit = false;
-    loop {
-        stdout.extend(read_pty_output(&mut master));
-        if start.elapsed() > Duration::from_millis(1200) {
-            if let Some(key) = keys.next() {
-                master.write_all(key).unwrap();
-                // Give the pager time to redraw before the next key or quit.
-                thread::sleep(Duration::from_millis(200));
-                stdout.extend(read_pty_output(&mut master));
-                continue;
-            }
-            if !sent_quit {
-                master.write_all(b"q").unwrap();
-                sent_quit = true;
-            }
-        }
-        if child.try_wait().unwrap().is_some() {
+    let mut screens = Vec::new();
+    wait_for_pager_marker(&mut master, &mut stdout, "WRAPMARK", start);
+    screens.push(String::from_utf8_lossy(&stdout).into_owned());
+
+    for key in keys {
+        let before = stdout.len();
+        master.write_all(key).unwrap();
+        // The redraw after a toggle is a new burst of output. Wait until that
+        // burst arrives instead of sending the next key on a timer.
+        loop {
             stdout.extend(read_pty_output(&mut master));
-            break;
+            if stdout.len() > before {
+                break;
+            }
+            if start.elapsed() > CHILD_WAIT_TIMEOUT {
+                panic!(
+                    "timed out waiting for the pager to redraw: {}",
+                    String::from_utf8_lossy(&stdout)
+                );
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        screens.push(String::from_utf8_lossy(&stdout[before..]).into_owned());
+    }
+
+    master.write_all(b"q").unwrap();
+    let status = loop {
+        stdout.extend(read_pty_output(&mut master));
+        if let Some(status) = child.try_wait().unwrap() {
+            stdout.extend(read_pty_output(&mut master));
+            break status;
         }
         if start.elapsed() > CHILD_WAIT_TIMEOUT {
             child.kill().unwrap();
@@ -5504,9 +5532,18 @@ fn run_builtin_pager_session(args: &[&str], keys: &[&[u8]]) -> String {
             );
         }
         thread::sleep(Duration::from_millis(50));
+    };
+    let mut stderr = String::new();
+    if let Some(mut pipe) = child.stderr.take() {
+        use std::io::Read;
+        pipe.read_to_string(&mut stderr).unwrap();
     }
-    child.wait().unwrap();
-    String::from_utf8_lossy(&stdout).into_owned()
+    assert!(
+        status.success(),
+        "builtin pager exited with {status}: {stderr}"
+    );
+    assert!(stderr.is_empty(), "builtin pager wrote to stderr: {stderr}");
+    screens
 }
 
 #[cfg(unix)]
@@ -5525,33 +5562,43 @@ fn builtin_pager_s_toggles_wrapping_after_chop() {
             "-S",
             "--style=plain",
             "--color=never",
+            "--theme=ansi",
             path.to_str().unwrap(),
         ],
         &[],
     );
     assert!(
-        chopped.contains("WRAPMARK"),
+        chopped[0].contains("WRAPMARK"),
         "expected chopped line start: {chopped:?}"
     );
     assert!(
-        !chopped.contains("TAILMARK"),
+        !chopped[0].contains("TAILMARK"),
         "expected -S to keep the tail off a 40-column screen: {chopped:?}"
     );
 
-    let wrapped = run_builtin_pager_session(
+    let screens = run_builtin_pager_session(
         &[
             "--paging=always",
             "--pager=builtin",
             "-S",
             "--style=plain",
             "--color=never",
+            "--theme=ansi",
             path.to_str().unwrap(),
         ],
-        &[b"S"],
+        &[b"S", b"\x08"],
     );
     assert!(
-        wrapped.contains("TAILMARK"),
-        "pressing S should wrap the chopped line and reveal the tail: {wrapped:?}"
+        !screens[0].contains("TAILMARK"),
+        "expected the first screen to stay chopped: {screens:?}"
+    );
+    assert!(
+        screens[1].contains("TAILMARK"),
+        "pressing S should wrap the chopped line and reveal the tail: {screens:?}"
+    );
+    assert!(
+        screens[2].contains("WRAPMARK") && !screens[2].contains("TAILMARK"),
+        "pressing Ctrl+H should chop the line again: {screens:?}"
     );
 }
 

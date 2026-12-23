@@ -2,7 +2,7 @@
 
 ## Features
 
-- Toggle line wrapping in the builtin pager with `S` after starting with `--wrap=never` or `-S`. `less` already toggles wrapping with `-S`, see #3
+- Toggle line wrapping in the builtin pager with `S` after starting with `--wrap=never` or `-S`. `less` already toggles wrapping with `-S`, see #3 (@aschofie)
 
 - Map F# and Visual C++ project files (`.fsproj`, `.vcxproj`, `.vcxproj.filters`) to XML syntax highlighting, see #4256 (@Majkey25)
 - Map `.flake8`, `.pypirc` and `pip.conf` to INI syntax highlighting, see #4169 (@Harp404)
