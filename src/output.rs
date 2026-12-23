@@ -3,9 +3,7 @@ use std::io;
 #[cfg(feature = "paging")]
 use std::process::Child;
 #[cfg(feature = "paging")]
-use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(feature = "paging")]
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 #[cfg(feature = "paging")]
 use std::thread::{spawn, JoinHandle};
 
@@ -21,6 +19,22 @@ use crate::wrapping::WrappingMode;
 pub struct BuiltinPager {
     pager: minus::Pager,
     handle: Option<JoinHandle<Result<()>>>,
+    view: Arc<Mutex<PagerView>>,
+}
+
+/// Text shown by the builtin pager.
+///
+/// minus 5.7 crops a horizontally scrolled line at a byte offset equal to the
+/// terminal width. That offset can land inside a multi-byte character, and the
+/// pager thread then panics. `bat` draws box-drawing characters in the default
+/// grid, so `--wrap=never` hits this on ordinary JSON and JSONL. Chop the lines
+/// here and leave minus wrapping enabled, so that crop path is never used.
+#[cfg(feature = "paging")]
+struct PagerView {
+    full: String,
+    pending: String,
+    cols: usize,
+    wrapping: bool,
 }
 
 #[cfg(feature = "paging")]
@@ -31,10 +45,13 @@ impl BuiltinPager {
         // `--wrap=never` / `-S` already leave lines unwrapped. Start chopped so the
         // builtin pager matches `less -S`, and `S` can turn wrapping back on.
         let wrap_lines = wrapping_mode != WrappingMode::NoWrapping(true);
-        if !wrap_lines {
-            pager.horizontal_scroll(true)?;
-        }
-        let wrapping = Arc::new(AtomicBool::new(wrap_lines));
+        let cols = console::Term::stdout().size().1 as usize;
+        let view = Arc::new(Mutex::new(PagerView {
+            full: String::new(),
+            pending: String::new(),
+            cols: cols.max(1),
+            wrapping: wrap_lines,
+        }));
 
         let mut input_register = minus::input::HashedEventRegister::default();
         minus::input::generate_default_bindings(&mut input_register);
@@ -45,15 +62,17 @@ impl BuiltinPager {
             minus::input::InputEvent::UpdateUpperMark(usize::MAX)
         });
         // `S` toggles wrapping. Keep Ctrl+H on the same state so the two keys cannot drift.
-        // `HorizontalScroll(val)` sets minus line wrapping to `val`.
-        let wrapping_for_s = wrapping.clone();
-        input_register.add_key_events(&["S"], move |_, _| {
-            let previously_wrapping = wrapping_for_s.fetch_xor(true, Ordering::SeqCst);
-            minus::input::InputEvent::HorizontalScroll(!previously_wrapping)
+        let view_for_s = view.clone();
+        let pager_for_s = pager.clone();
+        input_register.add_key_events(&["S"], move |_, ps| {
+            toggle_pager_wrapping(&view_for_s, &pager_for_s);
+            minus::input::InputEvent::UpdateUpperMark(ps.upper_mark)
         });
-        input_register.add_key_events(&["c-h", "c-s-h"], move |_, _| {
-            let previously_wrapping = wrapping.fetch_xor(true, Ordering::SeqCst);
-            minus::input::InputEvent::HorizontalScroll(!previously_wrapping)
+        let view_for_ctrl_h = view.clone();
+        let pager_for_ctrl_h = pager.clone();
+        input_register.add_key_events(&["c-h", "c-s-h"], move |_, ps| {
+            toggle_pager_wrapping(&view_for_ctrl_h, &pager_for_ctrl_h);
+            minus::input::InputEvent::UpdateUpperMark(ps.upper_mark)
         });
         pager
             .set_input_classifier(Box::new(input_register))
@@ -65,7 +84,129 @@ impl BuiltinPager {
                 minus::dynamic_paging(pager).map_err(Error::from)
             }))
         };
-        Ok(Self { pager, handle })
+        Ok(Self {
+            pager,
+            handle,
+            view,
+        })
+    }
+
+    fn flush_pending(&mut self) {
+        let chunk = {
+            let mut view = self.view.lock().unwrap_or_else(|err| err.into_inner());
+            if view.pending.is_empty() {
+                return;
+            }
+            let pending = std::mem::take(&mut view.pending);
+            if view.wrapping {
+                pending
+            } else {
+                chop_line(&pending, view.cols)
+            }
+        };
+        let _ = self.pager.push_str(chunk);
+    }
+}
+
+#[cfg(feature = "paging")]
+fn toggle_pager_wrapping(view: &Mutex<PagerView>, pager: &minus::Pager) {
+    let text = {
+        let mut view = view.lock().unwrap_or_else(|err| err.into_inner());
+        view.wrapping = !view.wrapping;
+        displayed_text(&view)
+    };
+    let _ = pager.set_text(text);
+}
+
+#[cfg(feature = "paging")]
+fn displayed_text(view: &PagerView) -> String {
+    if view.wrapping {
+        let mut text = view.full.clone();
+        text.push_str(&view.pending);
+        text
+    } else {
+        let mut text = chop_document(&view.full, view.cols);
+        if !view.pending.is_empty() {
+            text.push_str(&chop_line(&view.pending, view.cols));
+        }
+        text
+    }
+}
+
+#[cfg(feature = "paging")]
+fn chop_document(text: &str, cols: usize) -> String {
+    let mut chopped = String::new();
+    let mut rest = text;
+    while let Some(newline) = rest.find('\n') {
+        chopped.push_str(&chop_line(&rest[..newline], cols));
+        chopped.push('\n');
+        rest = &rest[newline + 1..];
+    }
+    if !rest.is_empty() {
+        chopped.push_str(&chop_line(rest, cols));
+    }
+    chopped
+}
+
+/// Keep the prefix of `line` that fits in `cols` display columns.
+/// Escape sequences stay intact, and a truncated styled line is reset so the
+/// next line does not inherit its color.
+#[cfg(feature = "paging")]
+fn chop_line(line: &str, cols: usize) -> String {
+    use unicode_width::UnicodeWidthChar;
+
+    let mut chopped = String::new();
+    let mut used = 0;
+    let mut truncated = false;
+    for sequence in crate::vscreen::EscapeSequenceIterator::new(line) {
+        if truncated {
+            break;
+        }
+        match sequence {
+            crate::vscreen::EscapeSequence::Text(text) => {
+                for ch in text.chars() {
+                    let width = UnicodeWidthChar::width(ch).unwrap_or(0);
+                    if used + width > cols {
+                        truncated = true;
+                        break;
+                    }
+                    chopped.push(ch);
+                    used += width;
+                }
+            }
+            other => chopped.push_str(other.raw()),
+        }
+    }
+    if truncated && line.contains('\u{1b}') {
+        chopped.push_str("\u{1b}[0m");
+    }
+    chopped
+}
+
+#[cfg(feature = "paging")]
+impl fmt::Write for BuiltinPager {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let chunks = {
+            let mut view = self.view.lock().unwrap_or_else(|err| err.into_inner());
+            view.full.push_str(s);
+            view.pending.push_str(s);
+            let mut chunks = Vec::new();
+            while let Some(newline) = view.pending.find('\n') {
+                let line: String = view.pending.drain(..=newline).collect();
+                if view.wrapping {
+                    chunks.push(line);
+                } else {
+                    let mut chopped = chop_line(line.trim_end_matches('\n'), view.cols);
+                    chopped.push('\n');
+                    chunks.push(chopped);
+                }
+            }
+            chunks
+        };
+        for chunk in chunks {
+            self.pager.push_str(chunk).map_err(|_| fmt::Error)?;
+        }
+        Ok(())
     }
 }
 
@@ -247,7 +388,7 @@ impl OutputType {
                     .ok_or("Could not open stdin for pager")?,
             ),
             #[cfg(feature = "paging")]
-            OutputType::BuiltinPager(ref mut pager) => OutputHandle::FmtWrite(&mut pager.pager),
+            OutputType::BuiltinPager(ref mut pager) => OutputHandle::FmtWrite(pager),
             OutputType::Stdout(ref mut handle) => OutputHandle::IoWrite(handle),
         })
     }
@@ -261,6 +402,7 @@ impl Drop for OutputType {
                 let _ = command.wait();
             }
             OutputType::BuiltinPager(ref mut pager) => {
+                pager.flush_pending();
                 if let Some(handle) = pager.handle.take() {
                     let _ = handle.join();
                 }

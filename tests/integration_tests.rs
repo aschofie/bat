@@ -5602,6 +5602,42 @@ fn builtin_pager_s_toggles_wrapping_after_chop() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+#[serial]
+fn builtin_pager_wrap_never_shows_utf8_grid() {
+    // The default grid draws `─`. minus used to panic while chopping that line,
+    // which left the builtin pager blank and waiting.
+    let tmp = tempdir().unwrap();
+    let path = tmp.path().join("sample.jsonl");
+    let long = format!("WRAPMARK{}TAILMARK", "x".repeat(50));
+    std::fs::write(&path, format!("{{\"text\":\"{long}\"}}\n")).unwrap();
+
+    let screens = run_builtin_pager_session(
+        &[
+            "--paging=always",
+            "--pager=builtin",
+            "--wrap=never",
+            "--color=never",
+            "--theme=ansi",
+            path.to_str().unwrap(),
+        ],
+        &[b"S"],
+    );
+    assert!(
+        screens[0].contains("WRAPMARK"),
+        "expected the JSONL line to be drawn: {screens:?}"
+    );
+    assert!(
+        !screens[0].contains("panicked"),
+        "builtin pager panicked while chopping UTF-8: {screens:?}"
+    );
+    assert!(
+        screens[1].contains("TAILMARK"),
+        "pressing S should reveal the chopped tail: {screens:?}"
+    );
+}
+
 #[test]
 #[serial]
 fn s_flag_respected_with_paging_always() {
